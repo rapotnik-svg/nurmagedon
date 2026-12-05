@@ -635,4 +635,86 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
             Ui.buzz(this, 50)
             return
         }
-        v
+                val base = selectedCfg()
+        val id = (cfgs.maxOfOrNull { it.id } ?: 0) + 1
+        val cfg = TriggerCfg(id, 0.5f, 0.5f, base.sizeDp, base.alphaPct, base.cps, base.ms, base.useMs, base.toggleMode)
+        cfgs.add(cfg)
+        selectedId = id
+        editMode = true
+        stopAllTaps()
+        for (v in views.values) v.editMode = true
+        addTriggerView(cfg)
+        bringOverlaysToFront()
+        refreshSelection()
+        panel?.rebuild()
+        Sfx.play(Sfx.S.ON)
+        scheduleSave()
+    }
+
+    override fun deleteSelected() {
+        if (cfgs.size <= 1) return
+        val cfg = selectedCfg()
+        val v = views.remove(cfg.id)
+        if (v != null) {
+            ShizukuBridge.stopTap(cfg.id)
+            try {
+                wm.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        cfgs.remove(cfg)
+        PosStore.remove(this, cfg.id)
+        selectedId = cfgs[0].id
+        reindex()
+        refreshSelection()
+        panel?.rebuild()
+        updateBubble()
+        Sfx.play(Sfx.S.OFF)
+        scheduleSave()
+    }
+
+    override fun changed(kind: Int) {
+        val cfg = selectedCfg()
+        val v = views[cfg.id] ?: return
+        when (kind) {
+            K_SIZE, K_ALPHA -> applyTrigger(v)
+            K_SPEED -> if (v.active) ShizukuBridge.startTap(cfg.id, v.tapX, v.tapY, cfg.intervalMs(), 0L)
+            K_MODE -> if (v.active) stopTrigger(v)
+        }
+        v.invalidate()
+        scheduleSave()
+    }
+
+    override fun stopEverything() {
+        stopAllTaps()
+        Sfx.play(Sfx.S.OFF)
+        Ui.buzz(this, 25)
+    }
+
+    override fun closePanel() {
+        if (!panelOpen) return
+        panelOpen = false
+        Sfx.play(Sfx.S.CLOSE)
+        Ui.buzz(this, 10)
+        bubble?.panelOpen = false
+        val p = panel ?: return
+        p.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(160)
+            .withEndAction { if (!panelOpen) detachPanel() }.start()
+    }
+
+    override fun dragPanel(dx: Float, dy: Float) {
+        val lp = panelLp ?: return
+        val p = panel ?: return
+        lp.x = (lp.x + dx.roundToInt()).coerceIn(0, maxOf(0, scrW - lp.width))
+        lp.y = (lp.y + dy.roundToInt()).coerceIn(0, maxOf(0, scrH - lp.height))
+        panelXFrac = (lp.x + lp.width / 2f) / scrW
+        panelTop = lp.y.toFloat() / scrH
+        safeUpdate(p, lp)
+    }
+
+    override fun dragPanelEnd() {}
+
+    override fun panelContentChanged() {
+        fitPanel()
+    }
+}
