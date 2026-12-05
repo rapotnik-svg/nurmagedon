@@ -17,9 +17,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -92,6 +92,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
     private var scrH = 0
     private var landscape = false
     private var currentLand = false
+    private var lastRotation = -1
     private var created = false
 
     private val relayoutRunnable = Runnable { relayoutAll() }
@@ -101,6 +102,18 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         Prefs.setBubble(this, bubbleX, bubbleY)
     }
 
+    private val rotPoll = object : Runnable {
+        override fun run() {
+            if (!created) return
+            try {
+                val d = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
+                if (d != null && d.rotation != lastRotation) relayoutAll()
+            } catch (_: Exception) {
+            }
+            ui.postDelayed(this, 600L)
+        }
+    }
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -108,6 +121,14 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
             scheduleRelayout()
         }
     }
+
+    // сюда Shizuku сообщает, что палец отпущен
+    private val tapCallback = object : ITapCallback.Stub() {
+        override fun onStopped(id: Int) {
+            ui.post { onHoldReleased(id) }
+        }
+    }
+    private val shListener: () -> Unit = { registerCallback() }
 
     // ---------- жизненный цикл ----------
 
@@ -159,7 +180,10 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         } catch (_: Exception) {
         }
         created = true
+        ShizukuBridge.addListener(shListener)
         ShizukuBridge.tryBind()
+        registerCallback()
+        ui.postDelayed(rotPoll, 600L)
         openPanel()
     }
 
@@ -171,7 +195,12 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
     override fun onDestroy() {
         running = false
         ui.removeCallbacksAndMessages(null)
+        ShizukuBridge.removeListener(shListener)
         ShizukuBridge.stopAll()
+        try {
+            ShizukuBridge.service?.setCallback(null)
+        } catch (_: Throwable) {
+        }
         if (created) {
             saveRunnable.run()
             try {
@@ -195,6 +224,13 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
             detachPanel()
         }
         super.onDestroy()
+    }
+
+    private fun registerCallback() {
+        try {
+            ShizukuBridge.service?.setCallback(tapCallback)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun startFg() {
@@ -233,18 +269,19 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
 
     private fun dp(v: Int): Int = Ui.dp(this, v)
 
+    /** Размер экрана берём у дисплея напрямую: он всегда актуален после поворота. */
     @Suppress("DEPRECATION")
     private fun updateScreen() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.currentWindowMetrics.bounds
-            scrW = b.width()
-            scrH = b.height()
+        val dm = DisplayMetrics()
+        val d = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
+        if (d != null) {
+            d.getRealMetrics(dm)
+            lastRotation = d.rotation
         } else {
-            val dm = DisplayMetrics()
             wm.defaultDisplay.getRealMetrics(dm)
-            scrW = dm.widthPixels
-            scrH = dm.heightPixels
         }
+        scrW = dm.widthPixels
+        scrH = dm.heightPixels
         landscape = scrW > scrH
     }
 
@@ -277,6 +314,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
     private fun scheduleRelayout() {
         ui.removeCallbacks(relayoutRunnable)
         ui.postDelayed(relayoutRunnable, 150L)
+        ui.postDelayed(relayoutRunnable, 700L)
     }
 
     private fun scheduleSave() {
@@ -403,6 +441,26 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         updateBubble()
     }
 
+    /** Shizuku сказал: палец отпущен, тапы уже остановлены. */
+    private fun onHoldReleased(id: Int) {
+        val v = views[id] ?: return
+        if (!v.active) return
+        v.activate(false)
+        setTouchable(v, true)
+        updateBubble()
+    }
+
+    private fun startHold(v: TriggerView): Boolean {
+        val s = ShizukuBridge.service ?: return false
+        val intervalNs = (v.cfg.intervalMs() * 1_000_000f).toLong()
+        val holdNs = (intervalNs / 3).coerceIn(1_000_000L, 8_000_000L)
+        return try {
+            s.startHold(v.cfg.id, v.tapX, v.tapY, intervalNs, holdNs, 60_000_000L)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     // TriggerView.Listener
 
     override fun onSelect(v: TriggerView) {
@@ -438,10 +496,12 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         val p = tapPoint(v)
         v.tapX = p.first
         v.tapY = p.second
+        // сначала просим Shizuku запомнить палец, потом делаем окно сквозным
+        var viaHold = false
+        if (!v.cfg.toggleMode) viaHold = startHold(v)
+        if (!viaHold) ShizukuBridge.startTap(v.cfg.id, v.tapX, v.tapY, v.cfg.intervalMs(), 60L)
         v.activate(true)
-        // окно становится "сквозным", чтобы тапы долетали до игры под кнопкой
         setTouchable(v, false)
-        ShizukuBridge.startTap(v.cfg.id, v.tapX, v.tapY, v.cfg.intervalMs(), 45L)
         Ui.buzz(this, 12)
         updateBubble()
     }
@@ -449,11 +509,9 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
     override fun onPressEnd(v: TriggerView, cancelled: Boolean) {
         if (editMode || !v.active) return
         if (v.cfg.toggleMode) return
-        if (cancelled && SystemClock.uptimeMillis() - v.pressStartMs < 300L) {
-            // система отменила касание, когда окно стало сквозным:
-            // оставляем макрос идти, остановить можно красной кнопкой ■
-            return
-        }
+        // отмену касания система присылает сама, когда окно становится сквозным:
+        // это не отпускание пальца, отпускание приходит от Shizuku
+        if (cancelled) return
         stopTrigger(v)
     }
 
@@ -564,157 +622,4 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         p.rebuild()
         fitPanel()
         if (!panelAttached) {
-            try {
-                wm.addView(p, lp)
-                panelAttached = true
-            } catch (_: Exception) {
-            }
-        }
-        p.alpha = 0f
-        p.scaleX = 0.92f
-        p.scaleY = 0.92f
-        p.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220)
-            .setInterpolator(DecelerateInterpolator()).start()
-        bubble?.panelOpen = true
-    }
-
-    private fun detachPanel() {
-        val p = panel ?: return
-        if (panelAttached) {
-            try {
-                wm.removeView(p)
-            } catch (_: Exception) {
-            }
-            panelAttached = false
-        }
-    }
-
-    private fun fitPanel() {
-        val p = panel ?: return
-        val lp = panelLp ?: return
-        if (scrW == 0 || scrH == 0) return
-        val w = minOf(dp(330), (scrW * 0.94f).toInt())
-        val maxH = (scrH * 0.92f).toInt()
-        p.measure(
-            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        )
-        val h = minOf(p.measuredHeight, maxH)
-        lp.width = w
-        lp.height = h
-        lp.x = (panelXFrac * scrW - w / 2f).toInt().coerceIn(0, maxOf(0, scrW - w))
-        lp.y = (panelTop * scrH).toInt().coerceIn(0, maxOf(0, scrH - h))
-        if (panelAttached) safeUpdate(p, lp)
-    }
-
-    // PanelHost
-
-    override fun all(): List<TriggerCfg> = cfgs
-
-    override fun selected(): TriggerCfg = selectedCfg()
-
-    override fun inEditMode(): Boolean = editMode
-
-    override fun switchMode(edit: Boolean) {
-        editMode = edit
-        if (edit) stopAllTaps()
-        for (v in views.values) v.editMode = edit
-        panel?.rebuild()
-    }
-
-    override fun select(id: Int) {
-        if (cfgs.none { it.id == id }) return
-        selectedId = id
-        refreshSelection()
-        panel?.rebuild()
-    }
-
-    override fun addTrigger() {
-        if (cfgs.size >= Prefs.MAX_BUTTONS) {
-            Sfx.play(Sfx.S.ERROR)
-            Ui.buzz(this, 50)
-            return
-        }
-                val base = selectedCfg()
-        val id = (cfgs.maxOfOrNull { it.id } ?: 0) + 1
-        val cfg = TriggerCfg(id, 0.5f, 0.5f, base.sizeDp, base.alphaPct, base.cps, base.ms, base.useMs, base.toggleMode)
-        cfgs.add(cfg)
-        selectedId = id
-        editMode = true
-        stopAllTaps()
-        for (v in views.values) v.editMode = true
-        addTriggerView(cfg)
-        bringOverlaysToFront()
-        refreshSelection()
-        panel?.rebuild()
-        Sfx.play(Sfx.S.ON)
-        scheduleSave()
-    }
-
-    override fun deleteSelected() {
-        if (cfgs.size <= 1) return
-        val cfg = selectedCfg()
-        val v = views.remove(cfg.id)
-        if (v != null) {
-            ShizukuBridge.stopTap(cfg.id)
-            try {
-                wm.removeView(v)
-            } catch (_: Exception) {
-            }
-        }
-        cfgs.remove(cfg)
-        PosStore.remove(this, cfg.id)
-        selectedId = cfgs[0].id
-        reindex()
-        refreshSelection()
-        panel?.rebuild()
-        updateBubble()
-        Sfx.play(Sfx.S.OFF)
-        scheduleSave()
-    }
-
-    override fun changed(kind: Int) {
-        val cfg = selectedCfg()
-        val v = views[cfg.id] ?: return
-        when (kind) {
-            K_SIZE, K_ALPHA -> applyTrigger(v)
-            K_SPEED -> if (v.active) ShizukuBridge.startTap(cfg.id, v.tapX, v.tapY, cfg.intervalMs(), 0L)
-            K_MODE -> if (v.active) stopTrigger(v)
-        }
-        v.invalidate()
-        scheduleSave()
-    }
-
-    override fun stopEverything() {
-        stopAllTaps()
-        Sfx.play(Sfx.S.OFF)
-        Ui.buzz(this, 25)
-    }
-
-    override fun closePanel() {
-        if (!panelOpen) return
-        panelOpen = false
-        Sfx.play(Sfx.S.CLOSE)
-        Ui.buzz(this, 10)
-        bubble?.panelOpen = false
-        val p = panel ?: return
-        p.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(160)
-            .withEndAction { if (!panelOpen) detachPanel() }.start()
-    }
-
-    override fun dragPanel(dx: Float, dy: Float) {
-        val lp = panelLp ?: return
-        val p = panel ?: return
-        lp.x = (lp.x + dx.roundToInt()).coerceIn(0, maxOf(0, scrW - lp.width))
-        lp.y = (lp.y + dy.roundToInt()).coerceIn(0, maxOf(0, scrH - lp.height))
-        panelXFrac = (lp.x + lp.width / 2f) / scrW
-        panelTop = lp.y.toFloat() / scrH
-        safeUpdate(p, lp)
-    }
-
-    override fun dragPanelEnd() {}
-
-    override fun panelContentChanged() {
-        fitPanel()
-    }
-}
+         
