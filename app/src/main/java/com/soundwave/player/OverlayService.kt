@@ -1,63 +1,21 @@
 package com.soundwave.player
 
-import android.animation.ValueAnimator
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.graphics.PixelFormat
-import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
-import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.provider.Settings
-import android.util.DisplayMetrics
 import android.view.Display
-import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import kotlin.math.roundToInt
 
-/** Позиции отдельно для вертикального и горизонтального экрана. id = 0 это чёрная кнопка. */
-object PosStore {
-    private fun sp(c: Context) = c.applicationContext.getSharedPreferences("sw_pos", Context.MODE_PRIVATE)
-    private fun key(id: Int, land: Boolean) = "p" + id + (if (land) "L" else "P")
-
-    fun get(c: Context, id: Int, land: Boolean): Pair<Float, Float>? {
-        val s = sp(c).getString(key(id, land), null) ?: return null
-        val parts = s.split(",")
-        if (parts.size != 2) return null
-        val x = parts[0].toFloatOrNull() ?: return null
-        val y = parts[1].toFloatOrNull() ?: return null
-        return Pair(x, y)
-    }
-
-    fun set(c: Context, id: Int, land: Boolean, x: Float, y: Float) {
-        sp(c).edit().putString(key(id, land), "$x,$y").apply()
-    }
-
-    fun remove(c: Context, id: Int) {
-        sp(c).edit().remove(key(id, true)).remove(key(id, false)).apply()
-    }
-}
-
-class OverlayService : Service(), TriggerView.Listener, PanelHost {
+class OverlayService : OverlayUiBase(), TriggerView.Listener {
 
     companion object {
         @Volatile
         var running = false
-
-        private const val CH = "sw_overlay"
-        private const val NID = 77
-        private const val ACTION_STOP = "com.soundwave.player.STOP"
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, OverlayService::class.java))
@@ -68,31 +26,11 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         }
     }
 
-    private lateinit var wm: WindowManager
-    private val ui = Handler(Looper.getMainLooper())
-
     private val cfgs = mutableListOf<TriggerCfg>()
     private val views = HashMap<Int, TriggerView>()
     private var selectedId = 0
     private var editMode = false
-
-    private var bubble: BubbleView? = null
-    private lateinit var bubbleLp: WindowManager.LayoutParams
-    private var bubbleX = 0.06f
-    private var bubbleY = 0.30f
-
-    private var panel: PanelView? = null
-    private var panelLp: WindowManager.LayoutParams? = null
-    private var panelOpen = false
-    private var panelAttached = false
-    private var panelXFrac = 0.5f
-    private var panelTop = 0.06f
-
-    private var scrW = 0
-    private var scrH = 0
-    private var landscape = false
     private var currentLand = false
-    private var lastRotation = -1
     private var created = false
 
     private val relayoutRunnable = Runnable { relayoutAll() }
@@ -135,7 +73,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == OverlayBase.ACTION_STOP) {
             stopSelf()
         }
         return START_NOT_STICKY
@@ -233,83 +171,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         }
     }
 
-    private fun startFg() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(NotificationChannel(CH, "Панель SoundWave", NotificationManager.IMPORTANCE_LOW))
-        val stopIntent = Intent(this, OverlayService::class.java)
-        stopIntent.action = ACTION_STOP
-        val stopPi = PendingIntent.getService(
-            this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val openIntent = Intent(this, ControlActivity::class.java)
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val openPi = PendingIntent.getActivity(
-            this, 2, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val n = Notification.Builder(this, CH)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("SoundWave")
-            .setContentText("Панель активна")
-            .setOngoing(true)
-            .setContentIntent(openPi)
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(this, R.drawable.ic_launcher_foreground), "Остановить", stopPi
-                ).build()
-            )
-            .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NID, n)
-        }
-    }
-
-    // ---------- экран и окна ----------
-
-    private fun dp(v: Int): Int = Ui.dp(this, v)
-
-    /** Размер экрана берём у дисплея напрямую: он всегда актуален после поворота. */
-    @Suppress("DEPRECATION")
-    private fun updateScreen() {
-        val dm = DisplayMetrics()
-        val d = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
-        if (d != null) {
-            d.getRealMetrics(dm)
-            lastRotation = d.rotation
-        } else {
-            wm.defaultDisplay.getRealMetrics(dm)
-        }
-        scrW = dm.widthPixels
-        scrH = dm.heightPixels
-        landscape = scrW > scrH
-    }
-
-    private fun baseParams(w: Int, h: Int): WindowManager.LayoutParams {
-        val lp = WindowManager.LayoutParams(
-            w, h,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        lp.gravity = Gravity.TOP or Gravity.START
-        if (Build.VERSION.SDK_INT >= 30) {
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        } else if (Build.VERSION.SDK_INT >= 28) {
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        return lp
-    }
-
-    private fun safeUpdate(v: View, lp: WindowManager.LayoutParams) {
-        try {
-            wm.updateViewLayout(v, lp)
-        } catch (_: Exception) {
-        }
-    }
+    // ---------- поворот экрана ----------
 
     private fun scheduleRelayout() {
         ui.removeCallbacks(relayoutRunnable)
@@ -317,7 +179,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         ui.postDelayed(relayoutRunnable, 700L)
     }
 
-    private fun scheduleSave() {
+    override fun scheduleSave() {
         ui.removeCallbacks(saveRunnable)
         ui.postDelayed(saveRunnable, 400L)
     }
@@ -327,7 +189,6 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         PosStore.set(this, 0, land, bubbleX, bubbleY)
     }
 
-    /** Поворот экрана: пересчитываем все окна. */
     private fun relayoutAll() {
         if (!created) return
         updateScreen()
@@ -515,66 +376,7 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         stopTrigger(v)
     }
 
-    // ---------- чёрная кнопка ♪ ----------
-
-    private fun createBubble() {
-        val b = BubbleView(this)
-        val sz = dp(52)
-        val lp = baseParams(sz, sz)
-        lp.alpha = 0.92f
-        bubbleLp = lp
-        bubble = b
-        placeBubble()
-        b.onTap = { onBubbleTap() }
-        b.onDrag = { dx, dy -> moveBubble(dx, dy) }
-        b.onDragEnd = { snapBubble() }
-        try {
-            wm.addView(b, lp)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun placeBubble() {
-        val sz = bubbleLp.width
-        bubbleLp.x = (bubbleX * scrW - sz / 2f).toInt().coerceIn(0, maxOf(0, scrW - sz))
-        bubbleLp.y = (bubbleY * scrH - sz / 2f).toInt().coerceIn(0, maxOf(0, scrH - sz))
-    }
-
-    private fun applyBubble() {
-        placeBubble()
-        val b = bubble ?: return
-        safeUpdate(b, bubbleLp)
-    }
-
-    private fun moveBubble(dx: Float, dy: Float) {
-        val b = bubble ?: return
-        val sz = bubbleLp.width
-        bubbleLp.x = (bubbleLp.x + dx.roundToInt()).coerceIn(0, maxOf(0, scrW - sz))
-        bubbleLp.y = (bubbleLp.y + dy.roundToInt()).coerceIn(0, maxOf(0, scrH - sz))
-        bubbleX = (bubbleLp.x + sz / 2f) / scrW
-        bubbleY = (bubbleLp.y + sz / 2f) / scrH
-        safeUpdate(b, bubbleLp)
-    }
-
-    private fun snapBubble() {
-        val sz = bubbleLp.width
-        val margin = dp(4)
-        val target = if (bubbleLp.x + sz / 2 < scrW / 2) margin else scrW - sz - margin
-        bubbleX = (target + sz / 2f) / scrW
-        scheduleSave()
-        ValueAnimator.ofInt(bubbleLp.x, target).apply {
-            duration = 220
-            interpolator = DecelerateInterpolator()
-            addUpdateListener {
-                bubbleLp.x = it.animatedValue as Int
-                val b = bubble
-                if (b != null) safeUpdate(b, bubbleLp)
-            }
-            start()
-        }
-    }
-
-    private fun onBubbleTap() {
+    override fun onBubbleTap() {
         if (anyActive()) {
             stopAllTaps()
             Sfx.play(Sfx.S.OFF)
@@ -584,42 +386,87 @@ class OverlayService : Service(), TriggerView.Listener, PanelHost {
         if (panelOpen) closePanel() else openPanel()
     }
 
-    private fun bringOverlaysToFront() {
-        val b = bubble
-        if (b != null) {
-            try {
-                wm.removeView(b)
-            } catch (_: Exception) {
-            }
-            try {
-                wm.addView(b, bubbleLp)
-            } catch (_: Exception) {
-            }
-        }
-        val p = panel
-        val plp = panelLp
-        if (panelAttached && p != null && plp != null) {
-            try {
-                wm.removeView(p)
-            } catch (_: Exception) {
-            }
-            try {
-                wm.addView(p, plp)
-            } catch (_: Exception) {
-            }
-        }
+    // ---------- PanelHost ----------
+
+    override fun all(): List<TriggerCfg> = cfgs
+
+    override fun selected(): TriggerCfg = selectedCfg()
+
+    override fun inEditMode(): Boolean = editMode
+
+    override fun switchMode(edit: Boolean) {
+        editMode = edit
+        if (edit) stopAllTaps()
+        for (v in views.values) v.editMode = edit
+        panel?.rebuild()
     }
 
-    // ---------- панель ----------
+    override fun select(id: Int) {
+        if (cfgs.none { it.id == id }) return
+        selectedId = id
+        refreshSelection()
+        panel?.rebuild()
+    }
 
-    private fun openPanel() {
-        if (panelOpen) return
-        panelOpen = true
-        Sfx.play(Sfx.S.OPEN)
-        Ui.buzz(this, 15)
-        val lp = panelLp ?: baseParams(dp(330), WindowManager.LayoutParams.WRAP_CONTENT).also { panelLp = it }
-        val p = panel ?: PanelView(this, this).also { panel = it }
-        p.rebuild()
-        fitPanel()
-        if (!panelAttached) {
-         
+    override fun addTrigger() {
+        if (cfgs.size >= Prefs.MAX_BUTTONS) {
+            Sfx.play(Sfx.S.ERROR)
+            Ui.buzz(this, 50)
+            return
+        }
+        val base = selectedCfg()
+        val id = (cfgs.maxOfOrNull { it.id } ?: 0) + 1
+        val cfg = TriggerCfg(id, 0.5f, 0.5f, base.sizeDp, base.alphaPct, base.cps, base.ms, base.useMs, base.toggleMode)
+        cfgs.add(cfg)
+        selectedId = id
+        editMode = true
+        stopAllTaps()
+        for (v in views.values) v.editMode = true
+        addTriggerView(cfg)
+        bringOverlaysToFront()
+        refreshSelection()
+        panel?.rebuild()
+        Sfx.play(Sfx.S.ON)
+        scheduleSave()
+    }
+
+    override fun deleteSelected() {
+        if (cfgs.size <= 1) return
+        val cfg = selectedCfg()
+        val v = views.remove(cfg.id)
+        if (v != null) {
+            ShizukuBridge.stopTap(cfg.id)
+            try {
+                wm.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        cfgs.remove(cfg)
+        PosStore.remove(this, cfg.id)
+        selectedId = cfgs[0].id
+        reindex()
+        refreshSelection()
+        panel?.rebuild()
+        updateBubble()
+        Sfx.play(Sfx.S.OFF)
+        scheduleSave()
+    }
+
+    override fun changed(kind: Int) {
+        val cfg = selectedCfg()
+        val v = views[cfg.id] ?: return
+        when (kind) {
+            K_SIZE, K_ALPHA -> applyTrigger(v)
+            K_SPEED -> if (v.active) ShizukuBridge.startTap(cfg.id, v.tapX, v.tapY, cfg.intervalMs(), 0L)
+            K_MODE -> if (v.active) stopTrigger(v)
+        }
+        v.invalidate()
+        scheduleSave()
+    }
+
+    override fun stopEverything() {
+        stopAllTaps()
+        Sfx.play(Sfx.S.OFF)
+        Ui.buzz(this, 25)
+    }
+}
